@@ -68,22 +68,9 @@ What runs in v1.0, and what was evaluated and left out (with the reason; most we
 | Quality and ops | Python 3.12, **uv**, **Polars**, **pydantic**, pytest, ruff, import-linter, **Toxiproxy**, Docker Compose, GitHub Actions | — |
 
 ## Architecture in one picture
-```mermaid
-flowchart LR
-  G["Generator<br/>open-loop load"] -->|payments| K1[("Kafka")]
-  K1 --> F["Flink SQL<br/>10-min window per user"]
-  F -->|payments-enriched| K2[("Kafka")]
-  K2 --> S["Scorer<br/>micro-batch + ONNX Runtime"]
-  R[("Redis<br/>30-day profile")] --> S
-  M["MLflow<br/>champion model"] --> S
-  S -->|decisions| K3[("Kafka")]
-  K3 --> L["Latency collector<br/>p50 / p95 / p99"]
-  API["gRPC / REST<br/>checkout calls"] -. same scoring code .-> S
-  K2 -.-> SH["Shadow scorer<br/>challenger model"]
-  K3 -.-> AU["Auditor<br/>Postgres"]
-  K3 -.-> EX["Explainer<br/>SHAP + LLM"]
-```
-Solid arrows are the **critical path** (p95 budget 80 ms); dotted arrows are the **async path**, where each
+<p align="center"><img src="docs/images/architecture.svg" width="760" alt="Architecture: generator, Kafka, Flink SQL, scorer with Redis and MLflow, decisions; gRPC/REST entrypoints; async shadow scorer, auditor, explainer and data lake"></p>
+
+The top row is the **critical path** (p95 budget 80 ms); the dashed boxes are the **async path**, where each
 service has its own consumer group and can be slow or down without changing a decision. Details in
 [section 4](#4-architecture).
 

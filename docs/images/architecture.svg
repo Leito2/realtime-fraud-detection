@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 470" role="img" aria-label="Architecture: critical path from generator through Kafka, Flink SQL and the scorer to decisions; async services around it">
+<style>
+text{font-family:-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1d2433}
+.t{font-size:12.5px;font-weight:600}.s{font-size:11px;fill:#5b6475}.al{font-size:11px;fill:#5b6475}.h{font-size:11px;fill:#5b6475;letter-spacing:.04em}
+.n{fill:#e8eefc;stroke:#2554c7;stroke-width:1.4}.n2{fill:#e6f4ec;stroke:#1e7a4c;stroke-width:1.4}
+.n3{fill:#fdf3e2;stroke:#9a5b00;stroke-width:1.4}.n4{fill:#f1ebf8;stroke:#6b3fa0;stroke-width:1.4;stroke-dasharray:5 3}
+.a{stroke:#5b6475;stroke-width:1.5;fill:none}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5b6475"/></marker></defs>
+<rect width="100%" height="100%" fill="#fff"/>
+<text class="h" x="10" y="22">CRITICAL PATH (p95 budget 80 ms)</text>
+<rect class="n3" x="10" y="35" width="100" height="56" rx="8"/><text class="t" x="60" y="60" text-anchor="middle">Generator</text><text class="s" x="60" y="77" text-anchor="middle">open-loop load</text>
+<line class="a" x1="110" y1="63" x2="133" y2="63" marker-end="url(#arr)"/>
+<rect class="n2" x="135" y="35" width="100" height="56" rx="8"/><text class="t" x="185" y="60" text-anchor="middle">payments</text><text class="s" x="185" y="77" text-anchor="middle">Kafka, key user_id</text>
+<line class="a" x1="235" y1="63" x2="258" y2="63" marker-end="url(#arr)"/>
+<rect class="n" x="260" y="35" width="100" height="56" rx="8"/><text class="t" x="310" y="60" text-anchor="middle">Flink SQL</text><text class="s" x="310" y="77" text-anchor="middle">10-min window</text>
+<line class="a" x1="360" y1="63" x2="383" y2="63" marker-end="url(#arr)"/>
+<rect class="n2" x="385" y="35" width="130" height="56" rx="8"/><text class="t" x="450" y="60" text-anchor="middle">payments-enriched</text><text class="s" x="450" y="77" text-anchor="middle">Kafka</text>
+<line class="a" x1="515" y1="63" x2="538" y2="63" marker-end="url(#arr)"/>
+<rect class="n" x="540" y="35" width="150" height="56" rx="8"/><text class="t" x="615" y="58" text-anchor="middle">Scorer</text><text class="s" x="615" y="75" text-anchor="middle">micro-batch + ONNX Runtime</text>
+<rect class="n3" x="135" y="150" width="120" height="56" rx="8"/><text class="t" x="195" y="174" text-anchor="middle">Profile builder</text><text class="s" x="195" y="191" text-anchor="middle">batch, 30 days</text>
+<line class="a" x1="255" y1="178" x2="283" y2="178" marker-end="url(#arr)"/>
+<rect class="n2" x="285" y="150" width="100" height="56" rx="8"/><text class="t" x="335" y="174" text-anchor="middle">Redis</text><text class="s" x="335" y="191" text-anchor="middle">user profile</text>
+<line class="a" x1="385" y1="165" x2="560" y2="93" marker-end="url(#arr)"/><text class="al" x="420" y="118">one read per batch</text>
+<rect class="n3" x="410" y="150" width="105" height="56" rx="8"/><text class="t" x="462" y="174" text-anchor="middle">MLflow</text><text class="s" x="462" y="191" text-anchor="middle">champion alias</text>
+<line class="a" x1="515" y1="165" x2="590" y2="93" marker-end="url(#arr)"/>
+<rect class="n2" x="540" y="150" width="150" height="56" rx="8"/><text class="t" x="615" y="174" text-anchor="middle">decisions</text><text class="s" x="615" y="191" text-anchor="middle">Kafka</text>
+<line class="a" x1="640" y1="91" x2="640" y2="148" marker-end="url(#arr)"/>
+<rect class="n3" x="540" y="250" width="150" height="56" rx="8"/><text class="t" x="615" y="274" text-anchor="middle">Latency collector</text><text class="s" x="615" y="291" text-anchor="middle">p50 / p95 / p99</text>
+<line class="a" x1="615" y1="206" x2="615" y2="248" marker-end="url(#arr)"/>
+<text class="h" x="10" y="240">SYNCHRONOUS ENTRYPOINTS</text>
+<rect class="n" x="10" y="250" width="245" height="56" rx="8"/><text class="t" x="132" y="274" text-anchor="middle">gRPC Score · REST POST /score</text><text class="s" x="132" y="291" text-anchor="middle">same scoring use case as the scorer</text>
+<rect class="n4" x="285" y="250" width="230" height="56" rx="8"/><text class="t" x="400" y="274" text-anchor="middle">Feature writer → Redis</text><text class="s" x="400" y="291" text-anchor="middle">state for the synchronous path</text>
+<line class="a" x1="285" y1="278" x2="257" y2="278" marker-end="url(#arr)"/>
+<text class="h" x="10" y="345">ASYNC PATH (own consumer group each; may be slow or down)</text>
+<rect class="n4" x="10" y="358" width="160" height="62" rx="8"/><text class="t" x="90" y="383" text-anchor="middle">Shadow scorer</text><text class="s" x="90" y="401" text-anchor="middle">challenger → shadow-scores</text>
+<rect class="n4" x="185" y="358" width="160" height="62" rx="8"/><text class="t" x="265" y="383" text-anchor="middle">Auditor → Postgres</text><text class="s" x="265" y="401" text-anchor="middle">decisions + labels</text>
+<rect class="n4" x="360" y="358" width="160" height="62" rx="8"/><text class="t" x="440" y="383" text-anchor="middle">Explainer</text><text class="s" x="440" y="401" text-anchor="middle">SHAP → LLM → gate</text>
+<rect class="n4" x="535" y="358" width="155" height="62" rx="8"/><text class="t" x="612" y="383" text-anchor="middle">Data lake + Evidently</text><text class="s" x="612" y="401" text-anchor="middle">backtests, drift</text>
+<text class="s" x="10" y="452">Across everything: Prometheus + Grafana (dashboards D1-D3) and optional tracing (OpenTelemetry → Tempo).</text>
+</svg>
