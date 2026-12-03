@@ -1,10 +1,32 @@
 # 🛡️ Real-time Fraud Detection Platform
 
+[![CI](https://github.com/Leito2/realtime-fraud-detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Leito2/realtime-fraud-detection/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 > Streaming fraud scoring — Kafka · Flink SQL · Redis · XGBoost/ONNX · Grafana — measured end to end with
 > open-loop load and percentiles. **Headline (measured):** 200 events/s sustained at p95 38.6 ms end to end on a single 8 GB laptop; the bottleneck is the Flink TaskManager.
 
-**Status:** v1.0, milestones M0-M10 built and measured. Full design in [`PLAN.md`](PLAN.md) (Spanish). Courses behind it: Flink, stream engines,
-Redis feature serving, Triton/ONNX, Grafana & latency engineering (Learning vault).
+**In plain words.** When someone pays online, the bank has a few hundred milliseconds to approve the payment,
+ask for a check or block it. Fraud shows up in *recent behaviour* (a stolen card is tested with tiny payments,
+then used several times in minutes), so the decision needs the user's last minutes of activity, computed while
+the payment is happening. This project does that: every payment flows through a streaming pipeline that
+computes those signals, a machine-learning model scores it, and a decision comes out in milliseconds. Around it
+are the pieces a real ML system needs (model registry and safe model swaps, a challenger tested on live traffic,
+explanations an analyst can read, dashboards, failure tests), and **every claim is backed by a measurement**,
+including the targets that were missed.
+
+**Status:** v1.0, milestones M0-M10 built and measured. Full design in [`PLAN.md`](PLAN.md) (Spanish); design
+decisions in [`docs/adr/`](docs/adr/); raw results in [`docs/results/`](docs/results/) and
+[`docs/resilience/`](docs/resilience/).
+
+## Contents
+- [Results at a glance](#tldr--results-at-a-glance) · [Tech stack](#tech-stack) · [Architecture in one picture](#architecture-in-one-picture)
+- [Part I — The big picture](#part-i--the-big-picture): problem, concepts, architecture, design decisions, the journey of a payment
+- [Part II — Components](#part-ii--components-concept--how-it-works-here--technical-details)
+- [Part III — The model](#part-iii--the-model-features--parity-cost-based-thresholds-offline-evaluation-lifecycle-drift-demo): data, rules vs models, ONNX, thresholds, lifecycle, explanations
+- [Part IV — Proof](#part-iv--proof-how-we-measure-results-e1e11-bottleneck-analysis-observability-resilience-f0f10): how it was measured, results E1-E11, resilience F0-F10
+- [Part V — Run it yourself](#part-v--run-it-yourself) · [Part VI — Reflection](#part-vi--reflection-limitations-lessons-future-work-glossary)
 
 ## TL;DR — Results at a Glance
 Every number is a measurement from `docs/results/` on one 8 GB Windows laptop (WSL2 about 5 GB), one generator.
@@ -19,31 +41,100 @@ Every number is a measurement from `docs/results/` on one 8 GB Windows laptop (W
 | Exactly-once | 0 duplicates after killing the TaskManager (1539 with at-least-once); p95 25 ms -> 1.1 s | [E5, F10](#resilience-what-happens-when-things-break-f0-f10) |
 | Failure experiments | 11 fault experiments plus a control: 10 of the 11 confirmed; F1 (39 s restart) refuted; 0 events lost in all | [F0-F10](#resilience-what-happens-when-things-break-f0-f10) |
 | Shadow challenger | not free here: p50 +0.4-5.5 ms with the shadow on (E8) | E8 |
+| Real data (offline) | IEEE-CIS: XGBoost PR-AUC 0.4723 vs 0.0365 for an amount rule | [IEEE-CIS](#serving-guarantees-windows-and-scaling-e4-e7-e10) |
+
+<p align="center"><img src="docs/results/e1-knee.svg" width="620" alt="p95 latency versus offered rate: under the 80 ms budget up to 300 events/s, then queues grow"></p>
+<p align="center"><sub>E1: median p95 per load step (3 repetitions each). Below the 80 ms budget up to 300 ev/s; from 400 ev/s the queues grow without bound.</sub></p>
 
 The target of the plan (80 ms p95 at thousands of events per second) is **not** met on this hardware: the honest
 number is 200 ev/s. The design is not the limit so much as one laptop running Kafka, Flink and the scorer together.
 
+## Tech stack
+What runs in v1.0, and what was evaluated and left out (with the reason; most were measured).
+
+| Area | Used | Evaluated, not adopted |
+|---|---|---|
+| Event transport | **Kafka** (topics keyed by `user_id`) | Redpanda (Kafka's RAM fit the budget) |
+| Stream processing | **Flink SQL**, per-event `OVER` windows | Tumbling windows (up to 10 min of extra latency); a PyFlink keyed operator for 1 h/24 h windows (built and measured, E7); Spark Structured Streaming, Kafka Streams (considered) |
+| Online features | **Redis** (30-day profile, one pipelined read per batch) | Feast, Dragonfly/Valkey (considered) |
+| Model | **XGBoost** + Optuna; a rules baseline | LightGBM (lower PR-AUC, ONNX export not faithful); a PyTorch MLP challenger (forgot one fraud type in the backtest) |
+| Serving | **ONNX Runtime** in-process | Native XGBoost (22x slower per call); **Triton** (built as a variant, adds a network hop, E4) |
+| Delivery guarantee | **At-least-once** + idempotent writes | Exactly-once sink (0 duplicates, but p95 25 ms -> 1.1 s, E5) |
+| Serialization | **JSON** | Avro + Schema Registry (one more container on 8 GB) |
+| Synchronous API | **gRPC** (protobuf, `buf` in CI) and **REST** (FastAPI) | gRPC bidirectional streaming (slower than unary, E11) |
+| MLOps | **MLflow** registry, **Postgres** audit store, **Evidently**, **SeaweedFS** (S3 API) | MinIO (stopped publishing images in 2025); ClickHouse/DuckDB, W&B (considered) |
+| Explanations | **SHAP** facts phrased by an LLM (**Ollama** or a mock, $0) behind a gate | Letting the LLM reason about the payment |
+| Observability | **Prometheus**, **Grafana** (dashboards as code), **OpenTelemetry** + **Tempo** | — |
+| Quality and ops | Python 3.12, **uv**, **Polars**, **pydantic**, pytest, ruff, import-linter, **Toxiproxy**, Docker Compose, GitHub Actions | — |
+
+## Architecture in one picture
+```mermaid
+flowchart LR
+  G["Generator<br/>open-loop load"] -->|payments| K1[("Kafka")]
+  K1 --> F["Flink SQL<br/>10-min window per user"]
+  F -->|payments-enriched| K2[("Kafka")]
+  K2 --> S["Scorer<br/>micro-batch + ONNX Runtime"]
+  R[("Redis<br/>30-day profile")] --> S
+  M["MLflow<br/>champion model"] --> S
+  S -->|decisions| K3[("Kafka")]
+  K3 --> L["Latency collector<br/>p50 / p95 / p99"]
+  API["gRPC / REST<br/>checkout calls"] -. same scoring code .-> S
+  K2 -.-> SH["Shadow scorer<br/>challenger model"]
+  K3 -.-> AU["Auditor<br/>Postgres"]
+  K3 -.-> EX["Explainer<br/>SHAP + LLM"]
+```
+Solid arrows are the **critical path** (p95 budget 80 ms); dotted arrows are the **async path**, where each
+service has its own consumer group and can be slow or down without changing a decision. Details in
+[section 4](#4-architecture).
+
 ## Part I — The Big Picture
 ### 1. The Problem: Fraud Is a Real-time Problem
+A card payment is approved, challenged or blocked while the customer waits at the checkout, and the fraud check
+gets only part of that budget: this project targets **p95 ≤ 80 ms** for its stage. The strongest signals are
+*behavioural and recent*: a burst of payments in a few minutes, a stolen card tested with tiny amounts, a jump to
+another country or device. Those signals must be up to date **at the moment of the payment**, so a nightly batch
+job is too late. That is why the system is built on streaming: Kafka carries the events, Flink computes each
+user's recent behaviour event by event, Redis serves the slow-changing profile and XGBoost decides in
+milliseconds.
+
+Fraud is also rare (0.84% of payments in this dataset) and adversarial, so accuracy is a useless metric, every
+false alarm annoys a real customer, and the model must be replaceable without stopping the service.
+
 ### 2. Core Concepts Primer
-Event logs and partitions · per-event vs micro-batch processing · event vs processing time · state, checkpoints and
-delivery guarantees · online vs offline features and train/serve skew · tail latency and coordinated omission ·
-champion/challenger, shadow mode, drift
-### Key technologies at a glance
-Chosen, and each one measured or tested somewhere in Part IV (why each was chosen over its alternatives: section 5).
-- **Kafka** — durable log that carries every payment event (one broker, topics keyed by `user_id`).
-- **Flink SQL** — computes each user's recent behaviour with per-event `OVER` windows.
-- **Redis** — serves the slow-changing user profile in one round trip per micro-batch.
-- **XGBoost + ONNX Runtime** — fast, explainable scoring on CPU (LightGBM and a PyTorch challenger compared; native XGBoost and Triton measured as serving alternatives).
-- **gRPC + REST** — synchronous scoring API for a checkout that needs an answer right away (benchmarked against each other, E11).
-- **MLflow** — model registry with a `champion` alias; the scorer hot-swaps models without losing events.
-- **Shadow mode, Evidently and Postgres** — challengers run on real traffic in their own consumer group; the audit store joins decisions with labels; drift is detected with Evidently.
-- **SeaweedFS (S3 API)** — versioned data lake for backtests.
-- **SHAP + an LLM that only phrases facts** — explanations that cannot invent causes (`mock`/`ollama`, $0).
-- **Prometheus, Grafana, OpenTelemetry/Tempo** — metrics, dashboards, optional tracing.
-- **Toxiproxy and the `chaos` framework** — fault injection with a written hypothesis per experiment.
-- **Python 3.12, uv, Polars, pydantic** — one workspace; `fraudcore` is the shared contract for training and serving.
+Short versions; each one is used later in the README.
+
+- **Event log and partitions.** Kafka stores events in order in *topics*, split into *partitions*. The key
+  (`user_id`) sends all of a user's payments to one partition, so their history is computed in one place.
+- **Per-event vs micro-batch.** Flink processes each payment as it arrives; the scorer groups the payments of a
+  few milliseconds into a *micro-batch* so one Redis read and one model call serve many payments.
+- **Event time vs processing time.** When something happened vs when it was processed. Event time is more exact
+  but has to wait for late events; that wait is added to every decision (E6).
+- **State, checkpoints and delivery guarantees.** Flink remembers each user's last 10 minutes (*state*) and
+  snapshots it (*checkpoints*). *At-least-once* loses nothing but may repeat; *exactly-once* never repeats but
+  shows results only after a checkpoint (E5).
+- **Online vs offline features and train/serve skew.** If the features computed live differ from those used in
+  training, the model degrades silently. Here both come from the same code and a test compares them.
+- **Tail latency and coordinated omission.** p95 = 95% of decisions are faster than this. A load generator that
+  waits for answers hides the queue; this one sends each payment at its scheduled time, whatever happens.
+- **Champion/challenger, shadow mode, drift.** The champion decides; a challenger scores the same traffic in
+  *shadow* without deciding; *drift* is when the fraud changes and the model needs replacing.
+
 ### 3. What This Project Demonstrates
+- **A complete streaming ML system**, not a notebook: ingestion, real-time features, serving, decisions, APIs
+  and the async services around them, all running together under a memory budget.
+- **Train/serve consistency by construction:** one shared package (`fraudcore`) for features and contracts, a
+  parity test between Flink and the offline code, and an ONNX parity gate before a model can serve.
+- **Honest performance engineering:** open-loop load, three repetitions per step, written validity rules, the
+  bottleneck identified with evidence, and the missed target published with the real number.
+- **The model lifecycle in production:** cost-based thresholds that travel with the model, hot swaps through
+  the MLflow registry, a shadow challenger, promotion criteria and a drift demo.
+- **Reliability engineering:** 11 failure experiments plus a control, each with a hypothesis written before the
+  run; degraded modes instead of outages; runbooks.
+- **Responsible use of an LLM:** the model decides, SHAP provides the facts, and the LLM only phrases them behind
+  a gate that rejects unsupported claims.
+- **Clean code where it pays:** Clean Architecture in the scorer and explainer (one use case served by Kafka,
+  gRPC and REST), contract-first protobuf, and dependency rules checked in CI.
+
 ### 4. Architecture
 
 #### How the code is organized
@@ -239,7 +330,7 @@ under the review-capacity cap, and written to `config/thresholds.yaml` (`make tr
 pair is review >= 0.70, block >= 0.98. The same cost routine is
 applied to every model in the table, so the cost column compares like with like.
 
-### Model lifecycle (so far)
+### Model lifecycle
 `make train` fits both libraries, checks ONNX parity, picks the champion, logs everything to MLflow (parameters, metrics, the
 `.onnx` file, its feature signature, the thresholds, the SHA-256 of the training data) and moves the `champion` alias.
 The scorer polls that alias every 5 seconds, downloads the new version, **refuses** it if its feature order differs from
@@ -311,11 +402,11 @@ On the live stack with the free `mock` provider, 90 s of traffic produced 67 `ll
 was being fetched) and 1 `template` explanation; with the LLM endpoint unreachable the same traffic produced templates (and a few
 `skipped` while the breaker was open) and the pipeline did not notice. `uv run explainer-audit` re-derives the facts of stored LLM
 explanations and counts unsupported claims: 0 of 67 for `mock`, which is faithful by construction, so that number says the audit
-works, not that a real model is faithful. The rate for a real model (Ollama) belongs to the measurement phase. Dashboard D5 shows
+works, not that a real model is faithful. The rate for a real model (Ollama) was not measured (see Future work). Dashboard D5 shows
 explanations by status, LLM latency, shed share and explainer lag; `GET /decisions/{payment_id}` on the admin API returns the
 decision with its label and explanation for a dispute.
 
-## Part IV — Proof (how we measure, results E1–E10, bottleneck analysis, observability, resilience F1–F10)
+## Part IV — Proof (how we measure, results E1–E11, bottleneck analysis, observability, resilience F0–F10)
 
 ### How we measure
 `make bench` runs the load protocol of [PLAN §5](PLAN.md): open-loop rate steps, a discarded warm-up, three repetitions
@@ -373,8 +464,8 @@ The 100 ev/s step of the final run failed the generator-validity rule (a load-ge
 the pipeline. From 400 ev/s the queues grow without bound in both runs. The container CPU shows where, in both runs. Final run (mean of the samples per step): at 200 ev/s the TaskManager is at 44% of a core;
 at 300 ev/s 115% (max 175%) against 23% for the scorer; at 400 ev/s 121% against 29% for the scorer, with Kafka also busy
 (124% mean at 400 ev/s). The earlier run read 100-131% for the TaskManager and under 3% for Redis. So **the bottleneck is the Flink job (one TaskManager on this laptop), not the scorer or the feature store**.
-The M1 smoke (500 ev/s, p95 96 ms, placeholder scorer) is an earlier measurement; 500 ev/s does not fit the budget in this run (p95 17 s, generator lag invalid).
-The `[X]k events/s` of the headline is therefore not reachable on this hardware, and this section is the real number.
+The M1 smoke (500 ev/s, p95 96 ms, placeholder scorer) is an earlier measurement; 500 ev/s does not fit the budget (median p95 35.8 s in the final run, 17 s in the earlier one).
+The plan's target of thousands of events per second is therefore not reachable on this hardware, and this section is the real number.
 
 ### Serving, guarantees, windows and scaling (E4-E7, E10)
 
@@ -608,7 +699,7 @@ Recommended `%UserProfile%\.wslconfig`: `[wsl2] memory=5GB processors=6 swap=2GB
 ```bash
 python scripts/doctor.py        # prerequisites
 uv sync --all-packages --dev    # or: make setup
-uv run pytest -q                # M0: contracts + feature definitions
+uv run pytest -q                # unit, contract and architecture tests
 make up PROFILE=core            # Kafka, Flink, Redis, Prometheus, scorer
 make smoke                      # end-to-end load test: prints p50/p95/p99   (RATE=500 make smoke for a lighter run)
 ```
@@ -620,9 +711,9 @@ First measurement (M1, 8 GB laptop, placeholder rule scorer; raw files in `docs/
 | 500 ev/s | 16 ms | 96 ms | 487 ms | 0 | |
 | 2 000 ev/s | 1 065 ms | 2 439 ms | 2 931 ms | 0 | saturated: queues build up (CPU-bound, see PLAN §8) |
 
-The 80 ms target is not met yet. Finding where the time goes is the job of M4.
+That first run used a placeholder scorer. The final numbers, with the real model and three repetitions per step, are in [E1](#e1---how-much-does-this-laptop-sustain-make-bench).
 
-## Part VI — Reflection (lessons, limitations, future work, glossary)
+## Part VI — Reflection (limitations, lessons, future work, glossary)
 
 ### Limitations (what was not measured or not achieved)
 * **Hardware.** 8 GB with WSL2 at about 5 GB. Rates above 200 ev/s were not sustained; four scorer processes, Triton under many clients and any run above one generator were not measured. Larger-machine numbers need larger-machine runs.
@@ -638,7 +729,32 @@ The 80 ms target is not met yet. Finding where the time goes is the job of M4.
 * Configuration plumbing fails silently: the Flink job ignored the exactly-once override because compose forwarded one variable, and a single-broker Kafka needs `transaction.state.log.replication.factor=1` or the transactional sink hangs forever.
 * Benchmark harnesses have bugs too: a collector idle timeout shorter than the checkpoint gap produced fake losses, and an asyncio write race made a gRPC client report 100% errors.
 
-### CV phrase (measured numbers only)
+### Future work
+* **Scale the bottleneck first:** more Flink parallelism and TaskManagers on a larger machine, a tuned buffer timeout (E3 shows the default is the expensive choice) and a binary format (Avro or Protobuf), each measured with the same protocol.
+* **Longer windows** (1 h, 24 h) for `slow_fraud`, which E7 showed is worth it, through the keyed operator (option B) once its PyFlink bridge is measured in thread mode.
+* **Triton under many concurrent clients**, where dynamic batching can pay off (E4 only measured one client).
+* **Faithfulness of a real LLM** (Ollama) in the explanation audit; the 0 of 67 unsupported claims is for the mock provider.
+* **Real streaming data**: replay IEEE-CIS through Kafka, not only offline.
+
+### Glossary
+| Term | Meaning |
+|---|---|
+| p50 / p95 / p99 | 50% / 95% / 99% of decisions are faster than this value |
+| Open-loop load | Each event is sent at its scheduled time, even if the system is slow, so queues show in the numbers |
+| Coordinated omission | The measurement error of a load generator that waits for answers and hides the queue |
+| OVER window | A window that emits one row per event, aggregating the preceding interval |
+| Train/serve skew | Features computed differently in training and in production |
+| PR-AUC, recall at 1% FPR | Quality on rare positives; how much fraud is caught while flagging 1 in 100 legitimate payments |
+| At-least-once / exactly-once | Nothing lost but repeats possible / each event counted once, visible only after a checkpoint |
+| Consumer group | A set of consumers sharing a topic; each group reads independently |
+| Shadow mode | A challenger model scores live traffic without deciding |
+| Champion alias | The registry pointer to the model that decides; moving it swaps the model |
+| Degraded decision | A decision taken with default profile values because Redis did not answer in time |
+| Circuit breaker | Stops calling a failing dependency for a while and uses a fallback |
+| DLQ | Dead-letter queue: a topic for malformed messages |
+| Burn rate | How fast the error budget of an SLO is being spent |
+
+### Summary (measured numbers only)
 * **Real-time fraud scoring pipeline** (Kafka -> Flink SQL windowed features -> Redis online store -> XGBoost on ONNX Runtime) that sustains **200 events/s at p95 38.6 ms end to end** on a single 8 GB laptop, measured open loop with three repetitions per step; the bottleneck was identified as the Flink TaskManager (115-121% of a core at 300-400 ev/s in the final run while the scorer stayed at 23-29%).
 * **Model serving and lifecycle:** XGBoost on ONNX Runtime is 22x faster than the native booster per call at batch 1 (0.021 vs 0.468 ms; parity 1.2e-7 against Triton); it beats a rules baseline at **0.674 vs 0.260 recall at 1% FPR** (PR-AUC 0.590 vs 0.164); the champion hot-swaps through the MLflow registry, and a challenger in shadow mode costs 0.4-5.5 ms of champion p50 on this hardware (E8).
 * **Contract-first gRPC scoring API** benchmarked against REST/JSON on the same model: **p99 8.6 ms vs 12.3 ms**, p50 3.5 vs 5.4 ms at 100 req/s (final measurement block, valid repetitions).

@@ -70,6 +70,7 @@ def knee_svg(rows: list[dict], width: int = 640, height: int = 360) -> str:
              f'aria-label="p95 latency versus offered rate">',
              '<style>text{font:12px sans-serif;fill:#333}.ax{stroke:#999}.ln{fill:none;stroke:#2563eb;'
              'stroke-width:2}.bud{stroke:#dc2626;stroke-dasharray:6 4}</style>',
+             '<rect width="100%" height="100%" fill="#fff"/>',            # readable on dark themes
              f'<line class="ax" x1="{left}" y1="{height - bottom}" x2="{width - right}" '
              f'y2="{height - bottom}"/>',
              f'<line class="ax" x1="{left}" y1="{top}" x2="{left}" y2="{height - bottom}"/>']

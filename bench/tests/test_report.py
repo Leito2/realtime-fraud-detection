@@ -31,3 +31,8 @@ def test_knee_chart_is_an_svg_with_the_budget_line_and_one_point_per_rate():
     svg = knee_svg(summarize(STEPS))
     assert svg.startswith("<svg") and svg.rstrip().endswith("</svg>")
     assert svg.count("<circle") == 3 and "80 ms" in svg
+
+
+def test_knee_chart_has_an_opaque_background_for_dark_themes():
+    svg = knee_svg(summarize(STEPS))
+    assert '<rect width="100%" height="100%" fill="#fff"/>' in svg
